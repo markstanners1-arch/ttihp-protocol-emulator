@@ -34,7 +34,7 @@ module host_spi (
     input  wire [15:0] rdata
 );
 
-    localparam TXFIFO = 6'h26, RXFIFO = 6'h27;
+    localparam TXFIFO = 6'h26, RXFIFO = 6'h27, PDATA = 6'h01;   // the ports: a burst stays on them
 
     // synchronisers
     reg [2:0] cs_s, sck_s, mosi_s;
@@ -62,7 +62,7 @@ module host_spi (
 
     assign miso = shout[15];
 
-    wire [5:0] next_addr = (addr == TXFIFO || addr == RXFIFO) ? addr : addr + 6'd1;
+    wire [5:0] next_addr = (addr == TXFIFO || addr == RXFIFO || addr == PDATA) ? addr : addr + 6'd1;
 
     always @(posedge clk) begin
         wr <= 1'b0;

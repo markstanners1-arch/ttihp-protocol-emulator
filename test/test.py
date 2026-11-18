@@ -1,11 +1,10 @@
-# SPDX-FileCopyrightText: © 2026 Mark Stanners
-# SPDX-License-Identifier: Apache-2.0
-#
-# Drives the chip only through its pins, as a real host would (SPI host port on ui_in[2:0] / uo_out[0]):
-#   1. write a setting and read it back
-#   2. load engine A with the UART transmit program, start it, send 'U' through its FIFO
-#   3. decode the serial line on engine pin 0 (uio[0]) and check the byte
-# Runs on the RTL and, in the gate-level test, on the final netlist.
+# Test of the v1.0 chip (RTL and gate level): drives it only through its pins, as a real host would
+# (SPI host port on ui_in[2:0], MISO uo_out[0], IRQ uo_out[1]). The checks of the v1.0 i9 testbench
+# (fpga/i9/tb_chip_i9.v in the design repository) through the Tiny Tapeout pins:
+#   ID 0x0034; CLKDIV written and read back on all four engines; IRQ low with nothing pending; a program loaded into
+#   engine 1 through PADDR / PDATA in one transaction (64 x 32-bit words, high half first), started by RUN, computes
+#   1000 + 234 and pushes it (debug PC and X, IRQ, RX FIFO); engine 2 waits for a host flag, clears it and sets
+#   another, which raises IRQ through IRQEN.
 
 import cocotb
 from cocotb.clock import Clock
@@ -13,8 +12,10 @@ from cocotb.triggers import ClockCycles
 
 HALF = 8                     # SCK half period in chip clocks (SPI must be <= clk/8)
 
-# programs/uart_tx.asm, assembled by model/asm.py
-UART_TX = [0xD881, 0x9FA0, 0xD727, 0x6001, 0x0643]
+# set x, 1000 / add x, 234 / mov isr, x / push block / done: jmp done   (model/asm.py, v1.0)
+PROG_A = [0x800003E8, 0xA00000EA, 0x50006001, 0x40002000, 0x00000004]
+# wait 1, flag 5, clear / flag set 6 / done: jmp done
+PROG_B = [0x10009405, 0xC0000006, 0x00000002]
 
 
 class Host:
@@ -56,72 +57,75 @@ class Host:
     async def write(self, eng, reg, *words):
         await self.transfer((eng << 12) | reg, list(words))
 
-    async def read(self, eng, reg, n=1):
-        return await self.transfer(0x8000 | (eng << 12) | reg, [0] * n)
+    async def read(self, eng, reg):
+        return (await self.transfer(0x8000 | (eng << 12) | reg, [0]))[0]
+
+
+def halves(prog, n):
+    out = []
+    for i in range(n):
+        w = prog[i] if i < len(prog) else 0
+        out += [w >> 16, w & 0xFFFF]
+    return out
 
 
 @cocotb.test()
 async def test_project(dut):
-    clock = Clock(dut.clk, 20, unit="ns")     # 50 MHz
-    cocotb.start_soon(clock.start())
+    cocotb.start_soon(Clock(dut.clk, 20, unit="ns").start())
     dut.ena.value = 1
     dut.ui_in.value = 0b001
     dut.uio_in.value = 0xFF                   # pull-ups on the two-way pins
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 10)
     dut.rst_n.value = 1
-    await ClockCycles(dut.clk, 10)
+    await ClockCycles(dut.clk, 400)           # past the 255-clock power-on count
     host = Host(dut)
+    irq = lambda: (int(dut.uo_out.value) >> 1) & 1
+    fails = []
 
-    # 1. a setting written and read back
-    await host.write(0, 0x21, 0x1234)
-    (v,) = await host.read(0, 0x21)
-    dut._log.info(f"CLKDIV read back 0x{v:04X}")
-    assert v == 0x1234
+    def check(what, got, want):
+        ok = got == want
+        dut._log.info("%s %s = 0x%04X%s" % ("ok:  " if ok else "FAIL:", what, got, "" if ok else ", expected 0x%04X" % want))
+        if not ok:
+            fails.append(what)
 
-    # 2. engine A: UART transmitter, one bit = 8 engine ticks, clkdiv 0 -> 8 chip clocks per bit
-    await host.write(0, 0x00, *(UART_TX + [0] * (32 - len(UART_TX))))
-    await host.write(0, 0x21, 0)                                  # CLKDIV
-    await host.write(0, 0x22, 0 | (1 << 5) | (4 << 10))           # start 0, wrap 1..4
-    await host.write(0, 0x23, 1 << 5)                             # out_base 0, out_count 1, set_base 0
-    await host.write(0, 0x24, 1 | (1 << 8) | (1 << 10) | (1 << 11))   # set_count 1, side 1 opt, out_right
-    await host.write(0, 0x20, 1)                                  # RUN
-    (st,) = await host.read(0, 0x28)
-    assert (st >> 8) & 1 == 1, f"engine A not running (STATUS 0x{st:04X})"
+    check("ID (v1.0, 4 engines)", await host.read(0, 0x2A), 0x0034)
+    for e in range(4):
+        await host.write(e, 0x21, 0x0100 + 7 * e)
+    for e in range(4):
+        check("engine %d CLKDIV read back" % e, await host.read(e, 0x21), 0x0100 + 7 * e)
+    check("IRQ with nothing pending", irq(), 0)
+
+    # engine 1: the whole program store in one transaction (PADDR 0, then PDATA as a port), unused words 0
+    await host.write(1, 0x00, 0, *halves(PROG_A, 64))
+    check("PADDR after 64 instructions (wraps to 0)", await host.read(1, 0x00), 0)
+    await host.write(1, 0x21, 0)                       # CLKDIV 0
+    await host.write(1, 0x22, 0x0400)                  # WRAP: bottom 0, top 4
+    await host.write(1, 0x3F, 0x0002)                  # RUN: engine 1 alone
+    check("RUN read back", await host.read(0, 0x3F), 0x0002)
+    await ClockCycles(dut.clk, 50)
+    check("engine 1 debug PC (parked at done)", await host.read(1, 0x04), 4)
+    check("engine 1 debug X = 1000 + 234", await host.read(1, 0x05), 1234)
+    check("IRQ: engine 1's RX FIFO holds a word", irq(), 1)
+    check("engine 1 RX FIFO", await host.read(1, 0x27), 1234)
+    check("IRQ after the read", irq(), 0)
+
+    # engine 2: waits for flag 5 (clearing it), sets flag 6; flag 6 raises IRQ through IRQEN
+    await host.write(2, 0x00, 0, *halves(PROG_B, 3))
+    await host.write(2, 0x21, 0)                       # CLKDIV 0 (it held 0x010E from above)
+    await host.write(2, 0x22, 0x0200)                  # WRAP: bottom 0, top 2
+    await host.write(0, 0x3E, 0x0040)                  # IRQEN: flag 6 only
+    await host.write(2, 0x20, 0x0001)                  # CTRL: run
     await ClockCycles(dut.clk, 20)
-    assert int(dut.uio_oe.value) & 1 == 1, "engine pin 0 not driven"
-    assert int(dut.uio_out.value) & 1 == 1, "UART line not idling high"
+    check("FLAGS before the host's go", await host.read(0, 0x3D), 0x0000)
+    await host.write(0, 0x3D, 0x0020)                  # set flag 5
+    await ClockCycles(dut.clk, 20)
+    check("IRQEN read back", await host.read(0, 0x3E), 0x0040)
+    check("FLAGS (read as engine 3)", await host.read(3, 0x3D), 0x0040)
+    check("FLAGS: 5 cleared by the engine, 6 set", await host.read(0, 0x3D), 0x0040)
+    check("IRQ from flag 6", irq(), 1)
+    await host.write(0, 0x3D, 0x4000)                  # clear flag 6
+    await ClockCycles(dut.clk, 4)
+    check("IRQ after clearing flag 6", irq(), 0)
 
-    # 3. send 'U' and decode it from the pin. The receiver starts listening BEFORE the byte is pushed
-    #    (the engine starts sending within a few clocks, before the SPI write has even finished).
-    def line():
-        return int(dut.uio_out.value) & 1
-
-    async def receive():
-        for _ in range(4000):
-            await ClockCycles(dut.clk, 1)
-            if line() == 0:
-                break
-        else:
-            return None
-        await ClockCycles(dut.clk, 4)             # middle of the start bit
-        if line() != 0:
-            return None
-        b = 0
-        for i in range(8):
-            await ClockCycles(dut.clk, 8)
-            b |= line() << i
-        await ClockCycles(dut.clk, 8)
-        return b if line() == 1 else None          # stop bit must be high
-
-    rx = cocotb.start_soon(receive())
-    await host.write(0, 0x26, ord("U"))
-    byte = await rx
-    assert byte is not None, "no valid frame seen"
-    dut._log.info(f"engine A sent 0x{byte:02X}")
-    assert byte == ord("U")
-
-    # 4. the input glitch filter register (chip-wide, 0x29) reads back
-    await host.write(0, 0x29, 0x2F)
-    (f,) = await host.read(1, 0x29)
-    assert f == 0x2F, f"FILTER read back 0x{f:04X}"
+    assert not fails, "%d checks failed: %s" % (len(fails), "; ".join(fails))

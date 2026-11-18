@@ -1,11 +1,11 @@
-// One protocol engine, built from docs/isa.md (v0.3).
+// One protocol engine, built from the v1.0 instruction set (32-bit words; private/isa_v1.md until docs/isa.md).
 // Checked against the Python model (model/engine.py) every system clock by model/cosim.py.
 //
-// In 74-series terms: a 16-bit clock divider, a 5-bit program counter, two 16-bit
+// In 74-series terms: a 16-bit clock divider, a 6-bit program counter, two 16-bit
 // loadable down-counters (X, Y), two 16-bit shift registers (OSR out, ISR in) with bit counters,
-// a 5-bit delay counter, a 16-bit stopwatch, a TX FIFO (TXDEPTH words; at 64 or 1024 a one-port
+// an 8-bit delay counter, a 16-bit adder (ADD and the MOV ALU), a 16-bit stopwatch, a TX FIFO (TXDEPTH words; at 64 or 1024 a one-port
 // memory, src/fifo_mem.v, behind a head register) and a 4-word RX FIFO, a 2-flip-flop
-// synchroniser on every input, a 32 x 16 program memory, a 32-bit CRC unit (src/crc32.v), and with SER = 1 the
+// synchroniser on every input, a 64 x 32 program memory, a 32-bit CRC unit (src/crc32.v), and with SER = 1 the
 // bit-cell serialiser (src/serialiser.v) that owns out_base while it sends. One instruction per engine tick.
 
 `timescale 1ns/1ps
@@ -21,22 +21,21 @@ module engine #(
 
     // configuration (set by the host, held steady while running)
     input  wire [15:0] cfg_clkdiv,
-    input  wire [4:0]  cfg_start,
-    input  wire [4:0]  cfg_wrap_bottom,
-    input  wire [4:0]  cfg_wrap_top,
+    input  wire [7:0]  cfg_start,         // program addresses are 8 bits, taken modulo 64
+    input  wire [7:0]  cfg_wrap_bottom,
+    input  wire [7:0]  cfg_wrap_top,
     input  wire [4:0]  cfg_out_base,
     input  wire [4:0]  cfg_out_count,     // 0-16
     input  wire [4:0]  cfg_set_base,
     input  wire [2:0]  cfg_set_count,     // 0-5
     input  wire [4:0]  cfg_side_base,
-    input  wire [1:0]  cfg_side_count,    // 0-2
-    input  wire        cfg_side_opt,
+    input  wire [1:0]  cfg_side_count,    // 0-3 (each instruction carries its own side-set enable)
     input  wire        cfg_side_dir,      // side-set writes pin directions, not levels
     input  wire [4:0]  cfg_in_base,
     input  wire [4:0]  cfg_jmp_pin,
     input  wire        cfg_out_right,
     input  wire        cfg_in_right,
-    input  wire [4:0]  cfg_fault_addr,
+    input  wire [7:0]  cfg_fault_addr,
     input  wire [12:0] cfg_sercfg,        // SERCFG: [0] en, [1] Manchester, [2] differential, [3] end marker, [4] CRC append,
                                           //         [5] complement, [6] CRC watches SER, [12:10] CRC skip words (SER = 1 only)
     input  wire [15:0] cfg_serdiv,        // half-bit period minus 1 (SER = 1 only)
@@ -45,8 +44,8 @@ module engine #(
 
     // program memory write port
     input  wire        imem_we,
-    input  wire [4:0]  imem_addr,
-    input  wire [15:0] imem_wdata,
+    input  wire [5:0]  imem_addr,
+    input  wire [31:0] imem_wdata,
 
     // host side of the FIFOs
     input  wire        host_push,
@@ -55,6 +54,7 @@ module engine #(
     output wire [15:0] host_pop_data,     // head of the RX FIFO
     output wire [10:0] tx_level,
     output wire [2:0]  rx_level,
+    output wire        tx_accept,         // a host push would be taken this clock (the FIFO patch asks)
 
     // pins
     input  wire [31:0] pins_in,
@@ -74,27 +74,36 @@ module engine #(
     input  wire        rx_fall,           // the receive pin at the last falling edge of clk (a latch outside)
     input  wire        rx_rise,           // the receive pin at the rising edge, before the chip's glitch filter
     input  wire        mode_wr,           // keyed SERCFG write: mode = mode_val
-    input  wire [1:0]  mode_val,          // 0 transmit, 1 receive, 2 full duplex
+    input  wire [1:0]  mode_val,          // 0 transmit, 1 receive, 2 full duplex, 3 capture
     input  wire        rx_arm,            // RXCFG write with the arm bit
     input  wire        host_bpop,         // host read of a received word (0x26 in receive mode, 0x37 in either)
     output wire [15:0] host_bpop_data,    // the buffer's head word
     output wire        buf_ready,         // ... and it is valid (a buffer read takes it this clock)
-    output wire [1:0]  mode,              // engine 0's mode (0 transmit, 1 receive, 2 full duplex)
+    output wire [1:0]  mode,              // engine 0's mode (0 transmit, 1 receive, 2 full duplex, 3 capture)
     output wire [10:0] rb_level,          // full duplex: words in the receive ring (for testing)
     output wire [10:0] rx_words,          // words received this frame, unsaturated (host register 0x39)
     output wire        rx_held,           // full duplex: a received word waits for the memory port (for testing)
     output wire        rx_ready,
     output wire [15:0] rxstat,
 
-    // engine state, visible for testing
-    output reg  [4:0]  pc,
+    // the cluster's flags (v1.0): their state at the start of the clock, and this clock's requests
+    input  wire [7:0]  flags_in,
+    output reg  [7:0]  flag_set,
+    output reg  [7:0]  flag_clr,
+    // ERR (sticky): [0] PUSH noblock dropped, [1] host TX write dropped, [2] host RX read empty
+    output reg  [2:0]  err,
+    input  wire [2:0]  err_clr,           // the host writes 1s to clear (a set in the same clock wins)
+    input  wire [2:0]  err_set,           // set by the cluster (a patched engine's host access)
+
+    // engine state, visible for testing and to the host (the debug window)
+    output reg  [5:0]  pc,
     output reg  [15:0] x,
     output reg  [15:0] y,
     output reg  [15:0] osr,
     output reg  [4:0]  osr_count,
     output reg  [15:0] isr,
     output reg  [4:0]  isr_count,
-    output reg  [4:0]  delay,
+    output reg  [7:0]  delay,
     output reg  [15:0] sw,
     output reg         sw_run
 );
@@ -128,9 +137,9 @@ module engine #(
     // Program memory reads on the clock (SRAM-style, see docs/isa.md): every clock it is given the
     // address of the instruction needed next (n_pc), so that word is ready for the next step.
     // While in reset it reads `start`. Programs are written only while the engine is held in reset.
-    wire [15:0] imem_rdata;
-    reg  [4:0]  n_pc;          // next program counter (from the logic below)
-    wire [4:0]  imem_raddr = !rst_n ? cfg_start : n_pc;
+    wire [31:0] imem_rdata;
+    reg  [5:0]  n_pc;          // next program counter (from the logic below)
+    wire [5:0]  imem_raddr = !rst_n ? cfg_start[5:0] : n_pc;
     prog_mem imem (
         .clk(clk), .we(imem_we), .re(1'b1),
         .addr(imem_we ? imem_addr : imem_raddr),
@@ -172,11 +181,14 @@ module engine #(
     reg        tx_pop_eng;          // PULL takes the head this clock (from the logic below)
     wire       ser_pop;             // the serialiser takes the head this clock
 
-    wire   rx_only       = (mode == 2'd1);  // receive: the program and the host are kept out of the buffer
+    wire   rx_only       = mode[0];         // receive or capture: the program's PULL and the host are kept out of the buffer
+    wire   cap           = (mode == 2'd3);  // capture: the engine's PUSH fills the buffer
+    reg    cap_wr, cap_drop;                // (from the step below) a PUSH wrote the buffer / was dropped, capture mode
     wire   fdx           = (mode == 2'd2);  // full duplex: the buffer is two rings, FT transmit + FR receive
     wire   tx_full       = fdx ? (tx_cnt == FT_N) : (tx_cnt == TXD_N);
     assign tx_level      = tx_cnt;
     assign rx_level      = rx_cnt;
+    assign tx_accept     = !tx_full && !rx_only;
     assign host_pop_data = rxm[rx_rd];
     wire   host_push_ok  = host_push && !tx_full && !rx_only;      // the host cannot fill the buffer in receive mode
     wire   host_pop_ok   = host_pop  && (rx_cnt != 3'd0);
@@ -216,16 +228,16 @@ module engine #(
         wire        busy_f    = host_push_ok || hold_free;
         wire        want_t    = (!tx_hv || tx_pop) && (unread != 11'd0);
         wire        want_r    = (!rb_hv || rb_pop) && (unread_r != 11'd0);
-        wire        wt = rst_n && (host_push_ok || (!fdx && rcv_wr));   // a write into the transmit ring (or the one buffer)
+        wire        wt = rst_n && (host_push_ok || (!fdx && (rcv_wr || cap_wr)));   // a write into the transmit ring (or the one buffer)
         wire        we = fdx ? (rst_n && busy_f) : wt;
         wire        re_t = rst_n && (fdx ? (!busy_f && want_t) : (!we && want_t));
         wire        re_r = rst_n && fdx && !busy_f && !want_t && want_r;
         wire [TAW-1:0] tx_wr_a = fdx ? {{(TAW-FTW){1'b0}}, tx_wr[FTW-1:0]} : tx_wr;
         wire [TAW-1:0] tx_rd_a = fdx ? {{(TAW-FTW){1'b0}}, tx_rd[FTW-1:0]} : tx_rd;
-        wire [TAW-1:0] addr = host_push_ok ? tx_wr_a : hold_free ? (FT_A + rb_wr) : (!fdx && rcv_wr) ? tx_wr_a :
+        wire [TAW-1:0] addr = host_push_ok ? tx_wr_a : hold_free ? (FT_A + rb_wr) : (!fdx && (rcv_wr || cap_wr)) ? tx_wr_a :
                               re_t ? tx_rd_a : (FT_A + rb_rd);
         fifo_mem #(.DEPTH(TXDEPTH)) txmem (.clk(clk), .we(we), .re(re_t || re_r), .addr(addr),
-                        .wdata(host_push_ok ? host_push_data : fdx ? hw_d : rcv_wdata), .rdata(mq));
+                        .wdata(host_push_ok ? host_push_data : fdx ? hw_d : cap_wr ? isr : rcv_wdata), .rdata(mq));
         assign tx_head  = rd_last ? mq : hold;
         assign tx_ready = tx_hv;
         assign rb_head  = rbd_last ? mq : rbhold;
@@ -329,10 +341,11 @@ module engine #(
             .rise_in(rx_rise), .fall_in(rx_fall),
             .mode_wr(mode_wr), .mode_val(mode_val), .arm(rx_arm), .start_req(ser_start && cfg_sercfg[0]),
             .ser_busy(ser_busy), .buf_full(rcv_full),
+            .cap_wr(cap_wr), .cap_fill(cap_wr && tx_cnt == TXD_N - 11'd1), .cap_drop(cap_drop),
             .mode(mode), .refused(r_refused), .wr(rcv_wr), .wdata(rcv_wdata), .clear(rcv_clear),
             .ready(rx_ready), .over(r_over), .locked(r_locked), .left(r_left), .words(r_words), .idle(r_idle),
             .accept(rcv_accept));
-        assign rxstat = {mode != 2'd0, (r_words > 11'd127) ? 7'd127 : r_words[6:0], r_left, r_refused, r_locked, r_over,
+        assign rxstat = {mode == 2'd1 || mode == 2'd2, (r_words > 11'd127) ? 7'd127 : r_words[6:0], r_left, r_refused, r_locked, r_over,
                          rx_ready};                               // the word count saturating at 127 (exact: rx_words)
         assign rx_words = r_words;
         wire _unused_rx = &{r_idle, 1'b0};
@@ -341,24 +354,21 @@ module engine #(
         assign rcv_wr = 1'b0; assign rcv_wdata = 16'd0; assign rcv_clear = 1'b0; assign rcv_accept = 1'b0;
         wire _unused_rx = &{cfg_rx_pin, cfg_rx_raw, cfg_rx_both, cfg_rxgap, rx_fall, rx_rise, mode_wr, mode_val, rx_arm, 1'b0};
     end endgenerate
-    // what WAIT sees: the pins, except index 24 on the serialiser's engine = busy, 25 = a received frame is ready
-    wire [31:0] wait_src = SER ? {sync2[31:26], rx_ready, ser_busy, sync2[23:0]} : sync2;
-
     // ------------------------------------------------------------------ working values for one step
     // (combinational: every one is assigned at the top of the always @(*) block)
-    reg [15:0] instr;
-    reg [2:0]  op;
-    reg [4:0]  mid;
-    reg [7:0]  a;
-    reg [2:0]  dbits;
-    reg [4:0]  dly, sval_full, pidx;
-    reg        sen, stall, do_jump, take;
-    reg [4:0]  jaddr, n;
+    reg [31:0] instr;
+    reg [3:0]  op;
+    reg [15:0] a;
+    reg [2:0]  sval;
+    reg [7:0]  dly, jaddr;
+    reg [4:0]  pidx;
+    reg        sen, stall, do_jump, take, wv;
+    reg [4:0]  n;
     reg [5:0]  sum6;
-    reg [15:0] data, v, msk;
+    reg [15:0] data, v, d, msk;
     reg [16:0] m17;
     reg [31:0] t32;
-    // shared hardware: one pin reader, one shifter, one pin writer (one instruction per step)
+    // shared hardware: one pin reader, one shifter, one pin writer, one adder (one instruction per step)
     reg [15:0] pins_rd;             // 16 pins from in_base
     reg [15:0] in_data;             // IN source, masked to n bits
     reg [31:0] sh_in, sh_out;       // the one 32-bit right shifter
@@ -369,8 +379,12 @@ module engine #(
     reg [31:0] pw_m, pw_d;
     reg        rx_push_eng;
     reg [15:0] rx_push_data;
+    reg        fwait;               // FLAG set-and-wait: the flag has been set, waiting for it to clear
+    reg        n_fwait;
+    reg [2:0]  e_set;               // ERR bits set this clock by the step
     // next state
-    reg [4:0]  n_osr_count, n_isr_count, n_delay;
+    reg [4:0]  n_osr_count, n_isr_count;
+    reg [7:0]  n_delay;
     reg [15:0] n_x, n_y, n_osr, n_isr, n_sw;
     reg        n_sw_run;
     reg [31:0] n_out_val, n_out_dir;
@@ -383,19 +397,20 @@ module engine #(
         n_isr = isr; n_isr_count = isr_count;
         n_delay = delay; n_sw = sw; n_sw_run = sw_run;
         n_out_val = oval; n_out_dir = out_dir;
-        tx_pop_eng = 0; rx_push_eng = 0; rx_push_data = 0;
+        n_fwait = fwait;
+        tx_pop_eng = 0; rx_push_eng = 0; rx_push_data = 0; cap_wr = 0; cap_drop = 0;
         ser_start = 0; ser_count = 0; crc_clr_time = 0; in_step = 0; in_bit = 0;
+        flag_set = 8'd0; flag_clr = 8'd0; e_set = 3'd0;
         instr = imem_rdata;     // the word at pc, read on the last clock
-        op = instr[15:13]; mid = instr[12:8]; a = instr[7:0];
-        dbits = 3'd5 - {1'b0, cfg_side_count} - {2'b0, cfg_side_opt};
-        dly = mid & ((5'd1 << dbits) - 5'd1);
-        sval_full = (mid >> dbits) & ((5'd1 << cfg_side_count) - 5'd1);
-        sen = (cfg_side_count != 2'd0) && (!cfg_side_opt || mid[4]);
-        stall = 0; do_jump = 0; jaddr = 0; take = 0;
+        op = instr[31:28]; a = instr[15:0];
+        sen = instr[27] && (cfg_side_count != 2'd0);
+        sval = instr[26:24] & ((3'd1 << cfg_side_count) - 3'd1);
+        dly = instr[23:16];
+        stall = 0; do_jump = 0; jaddr = 0; take = 0; wv = 0;
         n = (a[3:0] == 4'd0) ? 5'd16 : {1'b0, a[3:0]};
         m17 = (17'd1 << n) - 17'd1;
         msk = m17[15:0];
-        data = 0; v = 0; t32 = 0; sum6 = 0; pidx = 0;
+        data = 0; v = 0; d = 0; t32 = 0; sum6 = 0; pidx = 0;
         pw_en = 0; pw_dir = 0; pw_base = 0; pw_count = 0; pw_data = 0; pw_m = 0; pw_d = 0;
 
         // shared pin reader (IN pins and MOV pins)
@@ -405,7 +420,7 @@ module engine #(
         // shared shifter, set up for IN or OUT (whichever is executing; ignored otherwise)
         // IN  right: {data, isr} >> n          IN  left: ({isr,0} >> (16-n)) | data
         // OUT right: {0, osr} >> n             OUT left: {osr,0} >> (16-n): low = new osr, high = data
-        case (a[7:5])
+        case (a[15:13])
             3'd0: in_data = pins_rd;
             3'd1: in_data = x;
             3'd2: in_data = y;
@@ -417,7 +432,7 @@ module engine #(
         endcase
         in_data = in_data & msk;
         in_bit = cfg_in_right ? in_data[0] : in_data[n - 5'd1];   // the first bit shifted in
-        if (op == 3'd2) begin
+        if (op == 4'd2) begin
             sh_in  = cfg_in_right ? {in_data, isr} : {isr, 16'd0};
             sh_amt = cfg_in_right ? n : 5'd16 - n;
         end else begin
@@ -429,68 +444,91 @@ module engine #(
         if (tick) begin
             if (sw_run) n_sw = (sw == 16'hFFFF) ? sw : sw + 16'd1;
 
-            if (delay != 5'd0) begin
-                n_delay = delay - 5'd1;
+            if (delay != 8'd0) begin
+                n_delay = delay - 8'd1;
             end else begin
                 case (op)
-                3'd0: begin                                         // JMP
-                    case (a[7:5])
-                        3'd0: take = 1'b1;
-                        3'd1: take = (x == 16'd0);
-                        3'd2: begin take = (x != 16'd0); n_x = x - 16'd1; end
-                        3'd3: take = (y == 16'd0);
-                        3'd4: begin take = (y != 16'd0); n_y = y - 16'd1; end
-                        3'd5: take = (x != y);
-                        3'd6: take = sync2[cfg_jmp_pin];
-                        default: take = (osr_count < 5'd16);
+                4'd0: begin                                         // JMP
+                    case (a[15:12])
+                        4'd0:  take = 1'b1;
+                        4'd1:  take = (x == 16'd0);
+                        4'd2:  begin take = (x != 16'd0); n_x = x - 16'd1; end
+                        4'd3:  take = (y == 16'd0);
+                        4'd4:  begin take = (y != 16'd0); n_y = y - 16'd1; end
+                        4'd5:  take = (x != y);
+                        4'd6:  take = sync2[cfg_jmp_pin];
+                        4'd7:  take = (osr_count < 5'd16);
+                        4'd8:  take = flags_in[a[10:8]];
+                        4'd9:  take = !flags_in[a[10:8]];
+                        4'd10: take = !sync2[cfg_jmp_pin];
+                        4'd11: take = (x < y);
+                        4'd12: take = (x == y);
+                        4'd13: take = tx_ready && !ser_busy && !rx_only;   // a PULL would take a word now
+                        default: take = 1'b0;                              // 14, 15 reserved: never
                     endcase
-                    if (take) begin do_jump = 1'b1; jaddr = a[4:0]; end
-                end
-                3'd1: begin                                         // WAIT
-                    pidx = a[5] ? (cfg_in_base + a[4:0]) : a[4:0];
-                    if (wait_src[pidx] != a[7]) begin
-                        if (a[6] && y == 16'd0) begin
-                            do_jump = 1'b1; jaddr = cfg_fault_addr;
-                        end else begin
-                            if (a[6]) n_y = y - 16'd1;
-                            stall = 1'b1;
-                        end
+                    if (take) begin
+                        do_jump = 1'b1; jaddr = a[7:0];
+                        if (a[15:12] == 4'd8 && a[11]) flag_clr[a[10:8]] = 1'b1;
                     end
                 end
-                3'd2: begin                                         // IN
+                4'd1: begin                                         // WAIT
+                    case (a[13:11])
+                        3'd0: wv = sync2[a[4:0]];
+                        3'd1: begin pidx = cfg_in_base + a[4:0]; wv = sync2[pidx]; end
+                        3'd2: wv = flags_in[a[2:0]];
+                        3'd3: wv = ser_busy;                       // engine 0: the serialiser (0 elsewhere)
+                        3'd4: wv = rx_ready;                       // engine 0: a frame is ready / capture full
+                        default: wv = 1'b0;
+                    endcase
+                    if (wv != a[15]) begin
+                        if (a[14] && y == 16'd0) begin
+                            do_jump = 1'b1; jaddr = cfg_fault_addr;
+                        end else begin
+                            if (a[14]) n_y = y - 16'd1;
+                            stall = 1'b1;
+                        end
+                    end else if (a[13:11] == 3'd2 && a[10] && a[15]) begin
+                        flag_clr[a[2:0]] = 1'b1;                   // wait 1, flag n, clear
+                    end
+                end
+                4'd2: begin                                         // IN
                     in_step = 1'b1;
                     n_isr = cfg_in_right ? sh_out[15:0] : (sh_out[15:0] | in_data);
                     sum6 = {1'b0, isr_count} + {1'b0, n};
                     n_isr_count = (sum6 > 6'd16) ? 5'd16 : sum6[4:0];
                 end
-                3'd3: begin                                         // OUT
+                4'd3: begin                                         // OUT
                     n_osr = sh_out[15:0];
                     data  = (cfg_out_right ? osr : sh_out[31:16]) & msk;
                     sum6 = {1'b0, osr_count} + {1'b0, n};
                     n_osr_count = (sum6 > 6'd16) ? 5'd16 : sum6[4:0];
-                    case (a[7:5])
+                    case (a[15:13])
                         3'd0: begin pw_en = 1'b1; pw_base = cfg_out_base; pw_count = n; pw_data = data; end
                         3'd1: n_x = data;
                         3'd2: n_y = data;
                         3'd4: begin pw_en = 1'b1; pw_dir = 1'b1; pw_base = cfg_out_base; pw_count = n; pw_data = data; end
-                        3'd5: begin do_jump = 1'b1; jaddr = data[4:0]; end
+                        3'd5: begin do_jump = 1'b1; jaddr = data[7:0]; end
                         3'd6: begin n_isr = data; n_isr_count = n; end
                         default: ;
                     endcase
                 end
-                3'd4: begin                                         // PUSH / PULL
-                    if (!a[7]) begin
-                        if (a[6] && isr_count < 5'd16) begin
-                        end else if (rx_cnt == 3'd4) begin
-                            stall = a[5];
+                4'd4: begin                                         // PUSH / PULL
+                    if (!a[15]) begin
+                        if (a[14] && isr_count < 5'd16) begin
+                        end else if (cap ? tx_full : (rx_cnt == 3'd4)) begin
+                            if (a[13]) stall = 1'b1;
+                            else begin e_set[0] = 1'b1; cap_drop = cap; end       // dropped
+                        end else if (cap) begin
+                            cap_wr = 1'b1;                                         // into the buffer (data: isr)
+                            n_isr = 0; n_isr_count = 0;
                         end else begin
                             rx_push_eng = 1'b1; rx_push_data = isr;
                             n_isr = 0; n_isr_count = 0;
                         end
                     end else begin
-                        if (a[6] && osr_count < 5'd16) begin
-                        end else if (!tx_ready || ser_busy || rx_only) begin   // serialiser busy or receive mode: not the program's
-                            if (a[5]) stall = 1'b1;
+                        if (a[14] && osr_count < 5'd16) begin
+                        end else if (!tx_ready || ser_busy || rx_only) begin   // serialiser busy, receive or capture: not the program's
+                            if (a[13]) stall = 1'b1;
                             else begin n_osr = x; n_osr_count = 0; end
                         end else begin
                             tx_pop_eng = 1'b1;
@@ -498,32 +536,52 @@ module engine #(
                         end
                     end
                 end
-                3'd5: begin                                         // MOV
-                    case (a[2:0])
-                        3'd0: v = pins_rd;
-                        3'd1: v = x;
-                        3'd2: v = y;
-                        3'd3: v = 16'd0;
-                        3'd4: v = n_sw;
-                        3'd5: v = {6'd0, ser_under, ser_busy, 1'b0, rx_cnt, tx_sat4};
-                        3'd6: v = isr;
-                        default: v = osr;
+                4'd5: begin                                         // MOV
+                    case (a[3:0])
+                        4'd0: v = pins_rd;
+                        4'd1: v = x;
+                        4'd2: v = y;
+                        4'd4: v = n_sw;
+                        4'd5: v = {6'd0, ser_under, ser_busy, 1'b0, rx_cnt, tx_sat4};
+                        4'd6: v = isr;
+                        4'd7: v = osr;
+                        4'd8: v = {8'd0, flags_in};
+                        default: v = 16'd0;                        // 3 null; 9-15 read 0
                     endcase
-                    if (a[4:3] == 2'd1)      v = ~v;
-                    else if (a[4:3] == 2'd2) v = bitrev16(v);
-                    case (a[7:5])
-                        3'd0: begin pw_en = 1'b1; pw_base = cfg_out_base; pw_count = cfg_out_count; pw_data = v; end
-                        3'd1: n_x = v;
-                        3'd2: n_y = v;
-                        3'd3: begin ser_start = 1'b1; ser_count = v; end          // mov ser (engine 0 only)
-                        3'd5: begin do_jump = 1'b1; jaddr = v[4:0]; end
-                        3'd6: begin n_isr = v; n_isr_count = 0; end
-                        3'd7: begin n_osr = v; n_osr_count = 0; end
+                    case (a[15:12])
+                        4'd1: d = x;
+                        4'd2: d = y;
+                        4'd6: d = isr;
+                        4'd7: d = osr;
+                        default: d = 16'd0;
+                    endcase
+                    case (a[10:8])
+                        3'd1: v = ~v;
+                        3'd2: v = bitrev16(v);
+                        3'd3, 3'd4, 3'd5, 3'd6, 3'd7:               // the ALU: x, y, isr, osr only (others copy)
+                            if (a[15:12] == 4'd1 || a[15:12] == 4'd2 || a[15:12] == 4'd6 || a[15:12] == 4'd7)
+                                case (a[10:8])
+                                    3'd3: v = d + v;
+                                    3'd4: v = d - v;
+                                    3'd5: v = d ^ v;
+                                    3'd6: v = d & v;
+                                    default: v = d | v;
+                                endcase
+                        default: ;
+                    endcase
+                    case (a[15:12])
+                        4'd0: begin pw_en = 1'b1; pw_base = cfg_out_base; pw_count = cfg_out_count; pw_data = v; end
+                        4'd1: n_x = v;
+                        4'd2: n_y = v;
+                        4'd3: begin ser_start = 1'b1; ser_count = v; end          // mov ser (engine 0 only)
+                        4'd5: begin do_jump = 1'b1; jaddr = v[7:0]; end
+                        4'd6: begin n_isr = v; n_isr_count = 0; end
+                        4'd7: begin n_osr = v; n_osr_count = 0; end
                         default: ;
                     endcase
                 end
-                3'd6: begin                                         // SET
-                    case (a[7:5])
+                4'd6: begin                                         // SET
+                    case (a[15:13])
                         3'd0: begin pw_en = 1'b1; pw_base = cfg_set_base; pw_count = {2'b0, cfg_set_count}; pw_data = {11'd0, a[4:0]}; end
                         3'd1: n_x = {11'd0, a[4:0]};
                         3'd2: n_y = {11'd0, a[4:0]};
@@ -531,8 +589,8 @@ module engine #(
                         default: ;
                     endcase
                 end
-                default: begin                                      // TIME
-                    case (a[7:5])
+                4'd7: begin                                         // TIME
+                    case (a[15:13])
                         3'd0: begin n_sw = 16'd0; n_sw_run = 1'b1; end
                         3'd1: n_sw_run = 1'b0;
                         3'd2: n_x = n_sw;
@@ -542,6 +600,27 @@ module engine #(
                         default: ;
                     endcase
                 end
+                4'd8:  n_x = a;                                     // SETX
+                4'd9:  n_y = a;                                     // SETY
+                4'd10: n_x = x + a;                                 // ADDX
+                4'd11: n_y = y + a;                                 // ADDY
+                4'd12: begin                                        // FLAG
+                    case (a[15:14])
+                        2'd0: flag_set[a[2:0]] = 1'b1;
+                        2'd1: flag_clr[a[2:0]] = 1'b1;
+                        2'd2: begin                                 // set, then wait until clear
+                            if (!fwait) begin
+                                flag_set[a[2:0]] = 1'b1; n_fwait = 1'b1; stall = 1'b1;
+                            end else if (flags_in[a[2:0]]) begin
+                                stall = 1'b1;
+                            end else begin
+                                n_fwait = 1'b0;
+                            end
+                        end
+                        default: ;
+                    endcase
+                end
+                default: ;                                          // 13-15 reserved: nothing
                 endcase
 
                 // the one shared pin writer
@@ -552,13 +631,13 @@ module engine #(
 
                 // side-set: on every executed step, stalled or not; wins over the instruction
                 if (sen && cfg_side_dir)
-                    n_out_dir = wr_bits(n_out_dir, cfg_side_base, {3'b0, cfg_side_count}, {11'd0, sval_full});
+                    n_out_dir = wr_bits(n_out_dir, cfg_side_base, {3'b0, cfg_side_count}, {13'd0, sval});
                 else if (sen)
-                    n_out_val = wr_bits(n_out_val, cfg_side_base, {3'b0, cfg_side_count}, {11'd0, sval_full});
+                    n_out_val = wr_bits(n_out_val, cfg_side_base, {3'b0, cfg_side_count}, {13'd0, sval});
 
                 if (!stall) begin
                     n_delay = dly;
-                    n_pc = do_jump ? jaddr : ((pc == cfg_wrap_top) ? cfg_wrap_bottom : pc + 5'd1);
+                    n_pc = do_jump ? jaddr[5:0] : ((pc == cfg_wrap_top[5:0]) ? cfg_wrap_bottom[5:0] : pc + 6'd1);
                 end
             end
         end
@@ -567,7 +646,7 @@ module engine #(
     // ------------------------------------------------------------------ flip-flops
     always @(posedge clk) begin
         if (!rst_n) begin
-            pc <= cfg_start;
+            pc <= cfg_start[5:0];
             x <= 0; y <= 0;
             osr <= 0; osr_count <= 5'd16;
             isr <= 0; isr_count <= 0;
@@ -575,6 +654,7 @@ module engine #(
             oval <= 0; out_dir <= 0;
             div <= 0; sync1 <= 0; sync2 <= 0;
             rx_rd <= 0; rx_wr <= 0; rx_cnt <= 0;
+            fwait <= 1'b0; err <= 3'd0;
         end else begin
             // ---- registers
             pc <= n_pc; x <= n_x; y <= n_y;
@@ -582,8 +662,11 @@ module engine #(
             isr <= n_isr; isr_count <= n_isr_count;
             delay <= n_delay; sw <= n_sw; sw_run <= n_sw_run;
             oval <= n_out_val; out_dir <= n_out_dir;
+            fwait <= n_fwait;
             div <= tick ? cfg_clkdiv : div - 16'd1;
             sync2 <= sync1; sync1 <= pins_in;
+            // ---- ERR: a set beats the host's clear in the same clock
+            err <= (err & ~err_clr) | e_set | err_set | {host_pop && !host_pop_ok, host_push && !host_push_ok, 1'b0};
 
             // ---- RX FIFO (host and engine can act in the same clock; the TX FIFO is above)
             if (rx_push_eng)  begin rxm[rx_wr] <= rx_push_data; rx_wr <= rx_wr + 2'd1; end

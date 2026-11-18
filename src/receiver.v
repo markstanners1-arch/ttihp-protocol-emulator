@@ -29,13 +29,17 @@ module receiver #(
     input  wire        fall_in,         // the pin at the last falling edge of clk (latch outside the engine)
     // requests
     input  wire        mode_wr,         // keyed SERCFG write: change the mode to mode_val
-    input  wire [1:0]  mode_val,        // 0 transmit, 1 receive, 2 full duplex
+    input  wire [1:0]  mode_val,        // 0 transmit, 1 receive, 2 full duplex, 3 capture
     input  wire        arm,             // RXCFG write with the arm bit
     input  wire        start_req,       // MOV ser this clock with the serialiser enabled
     input  wire        ser_busy,
     input  wire        buf_full,        // the buffer (or the receive ring) is full (start of the clock)
+    // capture mode (mode 3, v1.0): the engine's PUSH fills the buffer; the word count, full and overrun are kept here
+    input  wire        cap_wr,          // a PUSH wrote the buffer this clock
+    input  wire        cap_fill,        // ... and it filled it
+    input  wire        cap_drop,        // a PUSH noblock found it full
     // results
-    output reg  [1:0]  mode,            // 0 transmit (reset), 1 receive, 2 full duplex
+    output reg  [1:0]  mode,            // 0 transmit (reset), 1 receive, 2 full duplex, 3 capture
     output reg         refused,
     output reg         wr,              // write wdata into the buffer this clock
     output reg  [15:0] wdata,
@@ -75,7 +79,7 @@ module receiver #(
         n_lv = lv; n_last = last; n_ready = ready; n_over = over; n_st = st; n_gap = gap; n_sh = sh; n_run = run;
         n_bits = bits; n_left = left; n_words = words; wr = 1'b0; wdata = 16'd0;
         s = 1'b0; is_edge = 1'b0; take = 1'b0; tb = 1'b0; w = 16'd0;
-        if (mode != 2'd0) begin                                    // receive or full duplex: the receiver listens
+        if (mode == 2'd1 || mode == 2'd2) begin                    // receive or full duplex: the receiver listens
             for (k = 0; k < 2; k = k + 1) begin
                 s = (k == 0) ? (cfg_both ? f2 : n_lv) : r2;
                 is_edge = s ^ n_lv;
@@ -127,6 +131,11 @@ module receiver #(
                 end
             end
         end
+        if (cap_wr) begin                                          // capture: the engine's PUSH wrote a word
+            if (n_words != WMAX) n_words = n_words + 11'd1;
+            if (cap_fill) n_ready = 1'b1;
+        end
+        if (cap_drop) n_over = 1'b1;
     end
 
     // ---- the direction, the arm, the refusals (decided on the state at the start of the clock)
@@ -153,7 +162,7 @@ module receiver #(
             if (accept) mode <= mode_val;
             if (mode_wr) refused <= !idle;
             else if (do_arm) refused <= 1'b0;
-            else if (start_req && mode == 2'd1) refused <= 1'b1;   // receive only: MOV ser refused
+            else if (start_req && mode[0]) refused <= 1'b1;        // receive or capture: MOV ser refused
         end
     end
 endmodule
