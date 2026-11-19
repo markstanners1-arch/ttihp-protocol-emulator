@@ -1,10 +1,14 @@
-# Test of the v1.0 chip (RTL and gate level): drives it only through its pins, as a real host would
+# Gate-level test of the v1.0 chip (LOCAL ONLY, never pushed): drives it only through its pins, as a real host would
 # (SPI host port on ui_in[2:0], MISO uo_out[0], IRQ uo_out[1]). The checks of the v1.0 i9 testbench
-# (fpga/i9/tb_chip_i9.v in the design repository) through the Tiny Tapeout pins:
+# (D:\ProtocolASIC_v1\fpga\i9\tb_chip_i9.v) through the Tiny Tapeout pins:
 #   ID 0x0034; CLKDIV written and read back on all four engines; IRQ low with nothing pending; a program loaded into
 #   engine 1 through PADDR / PDATA in one transaction (64 x 32-bit words, high half first), started by RUN, computes
 #   1000 + 234 and pushes it (debug PC and X, IRQ, RX FIFO); engine 2 waits for a host flag, clears it and sets
 #   another, which raises IRQ through IRQEN.
+# Added 19 Nov 2026 (the 18 Nov fixes, as test/tb_chip.v checks them): the power-on clear (an unloaded engine started
+#   straight after reset loops at word 0 and drives nothing); SIG (0x3C) 0 after reset, holds the host's value, the same
+#   through any engine number; LISTEN (MISC bit 10) holds a running program's pin direction off, and gives it back.
+# gl_test_v1.sh copies test_v1.py in as test/test.py of a local project copy; this file is its successor.
 
 import cocotb
 from cocotb.clock import Clock
@@ -90,6 +94,23 @@ async def test_project(dut):
             fails.append(what)
 
     check("ID (v1.0, 4 engines)", await host.read(0, 0x2A), 0x0034)
+
+    # power-on clear: engine 3, never loaded, started with START 9, loops at word 0 (`jmp 0`) and drives nothing
+    await host.write(3, 0x02, 9)                       # START 9
+    await host.write(3, 0x20, 0x0001)                  # CTRL: run
+    await ClockCycles(dut.clk, 50)
+    check("power-on clear: an unloaded engine loops at word 0 (jmp 0)", await host.read(3, 0x04), 0)
+    check("... and drives no pin (uio_oe)", int(dut.uio_oe.value), 0)
+    check("... and leaves the flags alone", await host.read(0, 0x3D), 0)
+    await host.write(3, 0x20, 0)
+    await host.write(3, 0x02, 0)
+
+    # SIG: 0 after reset, then whatever the host last wrote, the same through any engine number
+    check("SIG: 0 after reset (read as engine 3)", await host.read(3, 0x3C), 0)
+    await host.write(5, 0x3C, 0xA5C3)                  # written through an engine number past the last
+    check("SIG holds the host's signature (read as engine 0)", await host.read(0, 0x3C), 0xA5C3)
+    check("SIG the same through engine 2", await host.read(2, 0x3C), 0xA5C3)
+
     for e in range(4):
         await host.write(e, 0x21, 0x0100 + 7 * e)
     for e in range(4):
@@ -127,5 +148,26 @@ async def test_project(dut):
     await host.write(0, 0x3D, 0x4000)                  # clear flag 6
     await ClockCycles(dut.clk, 4)
     check("IRQ after clearing flag 6", irq(), 0)
+
+    # LISTEN: engine 0's program sets pin 0's direction and level; MISC[10] holds every direction off
+    await host.write(0, 0x00, 0, 0x6000, 0x8001,       # set pindirs, 1
+                     0x6000, 0x0001,                   # set pins, 1
+                     0x0000, 0x0002)                   # jmp 2
+    await host.write(0, 0x21, 0, 0x3F00, 0, 0x0401, 0) # clkdiv 0, wrap 0..63, set_base 0, set_count 1, LISTEN
+    await host.write(0, 0x02, 0)                       # START 0
+    await host.write(0, 0x20, 0x0001)                  # CTRL: run
+    await ClockCycles(dut.clk, 50)
+    check("LISTEN: engine 0's program has run (parked at word 2)", await host.read(0, 0x04), 2)
+    check("LISTEN: MISC read back", await host.read(0, 0x24), 0x0401)
+    check("LISTEN on: pin 0 not driven (uio_oe[0])", int(dut.uio_oe.value) & 1, 0)
+    await host.write(0, 0x24, 0x0001)
+    await ClockCycles(dut.clk, 4)
+    check("LISTEN off: pin 0 driven (the program's direction was kept)", int(dut.uio_oe.value) & 1, 1)
+    check("LISTEN off: pin 0 high (uio_out[0])", int(dut.uio_out.value) & 1, 1)
+    await host.write(0, 0x24, 0x0401)
+    await ClockCycles(dut.clk, 4)
+    check("LISTEN on again: let go at once", int(dut.uio_oe.value) & 1, 0)
+    await host.write(0, 0x20, 0)
+    await host.write(0, 0x24, 0)
 
     assert not fails, "%d checks failed: %s" % (len(fails), "; ".join(fails))

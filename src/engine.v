@@ -17,7 +17,8 @@ module engine #(
     parameter CRC     = 1               // 1: the CRC unit is built; 0: crc reads 0 (IN source 7 reads zeros, TIME 5 does nothing)
 ) (
     input  wire        clk,
-    input  wire        rst_n,
+    input  wire        rst_n,             // the engine's reset: the chip's reset, and held while the engine is stopped
+    input  wire        por_n,             // the chip's reset alone (ERR is kept while the engine is stopped)
 
     // configuration (set by the host, held steady while running)
     input  wire [15:0] cfg_clkdiv,
@@ -31,6 +32,7 @@ module engine #(
     input  wire [4:0]  cfg_side_base,
     input  wire [1:0]  cfg_side_count,    // 0-3 (each instruction carries its own side-set enable)
     input  wire        cfg_side_dir,      // side-set writes pin directions, not levels
+    input  wire        cfg_listen,        // MISC[10] LISTEN: the engine drives no pin, whatever its program does
     input  wire [4:0]  cfg_in_base,
     input  wire [4:0]  cfg_jmp_pin,
     input  wire        cfg_out_right,
@@ -59,7 +61,7 @@ module engine #(
     // pins
     input  wire [31:0] pins_in,
     output wire [31:0] out_val,           // the levels on the pins (the serialiser's on its pins while it sends)
-    output reg  [31:0] out_dir,
+    output wire [31:0] out_dir,           // the directions the program has set, all 0 while LISTEN is on
 
     // serialiser and CRC unit, for the host registers
     output wire        ser_busy,
@@ -178,6 +180,8 @@ module engine #(
     reg [1:0]  rx_rd, rx_wr;
     reg [2:0]  rx_cnt;
     reg [31:0] oval;                // the program's pin levels (OUT, SET, MOV pins, side-set)
+    reg [31:0] dir_q;               // the program's pin directions; LISTEN holds the output at 0 (the register keeps them)
+    assign out_dir = cfg_listen ? 32'd0 : dir_q;
     reg        tx_pop_eng;          // PULL takes the head this clock (from the logic below)
     wire       ser_pop;             // the serialiser takes the head this clock
 
@@ -188,9 +192,9 @@ module engine #(
     wire   tx_full       = fdx ? (tx_cnt == FT_N) : (tx_cnt == TXD_N);
     assign tx_level      = tx_cnt;
     assign rx_level      = rx_cnt;
-    assign tx_accept     = !tx_full && !rx_only;
+    assign tx_accept     = rst_n && !tx_full && !rx_only;          // a stopped engine takes nothing (the patch holds)
     assign host_pop_data = rxm[rx_rd];
-    wire   host_push_ok  = host_push && !tx_full && !rx_only;      // the host cannot fill the buffer in receive mode
+    wire   host_push_ok  = host_push && rst_n && !tx_full && !rx_only;   // nor while stopped or in receive mode (ERR bit 1)
     wire   host_pop_ok   = host_pop  && (rx_cnt != 3'd0);
     wire   bpop_ok       = host_bpop && rx_only && tx_ready;       // receive: the host reads a received word
     wire   tx_pop        = tx_pop_eng | ser_pop | bpop_ok;
@@ -396,7 +400,7 @@ module engine #(
         n_osr = osr; n_osr_count = osr_count;
         n_isr = isr; n_isr_count = isr_count;
         n_delay = delay; n_sw = sw; n_sw_run = sw_run;
-        n_out_val = oval; n_out_dir = out_dir;
+        n_out_val = oval; n_out_dir = dir_q;
         n_fwait = fwait;
         tx_pop_eng = 0; rx_push_eng = 0; rx_push_data = 0; cap_wr = 0; cap_drop = 0;
         ser_start = 0; ser_count = 0; crc_clr_time = 0; in_step = 0; in_bit = 0;
@@ -627,7 +631,7 @@ module engine #(
                 pw_m = rotl32((32'd1 << pw_count) - 32'd1, pw_base);
                 pw_d = rotl32({16'd0, pw_data}, pw_base);
                 if (pw_en && !pw_dir) n_out_val = (oval & ~pw_m) | (pw_d & pw_m);
-                if (pw_en &&  pw_dir) n_out_dir = (out_dir & ~pw_m) | (pw_d & pw_m);
+                if (pw_en &&  pw_dir) n_out_dir = (dir_q & ~pw_m) | (pw_d & pw_m);
 
                 // side-set: on every executed step, stalled or not; wins over the instruction
                 if (sen && cfg_side_dir)
@@ -641,6 +645,10 @@ module engine #(
                 end
             end
         end
+
+        // A stopped engine (held in reset) still decodes its START word every clock: it asks for nothing outside
+        // itself, no flag change and no ERR bit (formal finding 2, 16 Nov 2026).
+        if (!rst_n) begin flag_set = 8'd0; flag_clr = 8'd0; e_set = 3'd0; end
     end
 
     // ------------------------------------------------------------------ flip-flops
@@ -651,28 +659,33 @@ module engine #(
             osr <= 0; osr_count <= 5'd16;
             isr <= 0; isr_count <= 0;
             delay <= 0; sw <= 0; sw_run <= 0;
-            oval <= 0; out_dir <= 0;
+            oval <= 0; dir_q <= 0;
             div <= 0; sync1 <= 0; sync2 <= 0;
             rx_rd <= 0; rx_wr <= 0; rx_cnt <= 0;
-            fwait <= 1'b0; err <= 3'd0;
+            fwait <= 1'b0;
         end else begin
             // ---- registers
             pc <= n_pc; x <= n_x; y <= n_y;
             osr <= n_osr; osr_count <= n_osr_count;
             isr <= n_isr; isr_count <= n_isr_count;
             delay <= n_delay; sw <= n_sw; sw_run <= n_sw_run;
-            oval <= n_out_val; out_dir <= n_out_dir;
+            oval <= n_out_val; dir_q <= n_out_dir;
             fwait <= n_fwait;
             div <= tick ? cfg_clkdiv : div - 16'd1;
             sync2 <= sync1; sync1 <= pins_in;
-            // ---- ERR: a set beats the host's clear in the same clock
-            err <= (err & ~err_clr) | e_set | err_set | {host_pop && !host_pop_ok, host_push && !host_push_ok, 1'b0};
 
             // ---- RX FIFO (host and engine can act in the same clock; the TX FIFO is above)
             if (rx_push_eng)  begin rxm[rx_wr] <= rx_push_data; rx_wr <= rx_wr + 2'd1; end
             if (host_pop_ok)  rx_rd <= rx_rd + 2'd1;
             rx_cnt <= rx_cnt + {2'b0, rx_push_eng} - {2'b0, host_pop_ok};
         end
+    end
+
+    // ---- ERR: cleared only by the chip's reset (kept while the engine is stopped, so a host write or a patched word
+    // refused by a stopped engine is recorded); a set beats the host's clear in the same clock
+    always @(posedge clk) begin
+        if (!por_n) err <= 3'd0;
+        else        err <= (err & ~err_clr) | e_set | err_set | {host_pop && !host_pop_ok, host_push && !host_push_ok, 1'b0};
     end
 
 endmodule

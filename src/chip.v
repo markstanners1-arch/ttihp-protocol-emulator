@@ -52,9 +52,14 @@ module protocol_chip #(
 
     // ------------------------------------------------------------ chip-wide registers
     reg [7:0] r_filter;                 // input glitch filter: [3:0] N, [7:4] P (docs/input_filter.md)
+    reg [15:0] r_sig;                   // SIG (0x3C): the host's signature, 0 after reset. The chip cannot sense its supply;
+                                        // a reset or a dip that scrambles the flip-flops shows to the host as a wrong value
     always @(posedge clk) begin
-        if (!rst_n) r_filter <= 8'd0;
-        else if (h_wr && clu_ok_r && h_addr == 6'h29) r_filter <= h_wdata[7:0];   // whatever the engine field says
+        if (!rst_n) begin r_filter <= 8'd0; r_sig <= 16'd0; end
+        else begin
+            if (h_wr && clu_ok_r && h_addr == 6'h29) r_filter <= h_wdata[7:0];   // whatever the engine field says
+            if (h_wr && clu_ok_r && h_addr == 6'h3C) r_sig    <= h_wdata;
+        end
     end
 
     // ------------------------------------------------------------ pins as the engines see them (32 numbers)
@@ -116,6 +121,7 @@ module protocol_chip #(
         else case (h_addr)
             6'h29:   h_rdata = {8'd0, r_filter};                  // chip-wide
             6'h2A:   h_rdata = {8'd0, 4'd3, NENG4};               // ID: [7:4] spec version 3 (v1.0), [3:0] engines
+            6'h3C:   h_rdata = r_sig;                             // SIG (chip-wide)
             default: h_rdata = sel_rdata;
         endcase
     end
