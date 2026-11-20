@@ -38,31 +38,31 @@ def arrow(x0, y0, x1, y1, both=False):
                                 mutation_scale=14))
 
 
-ax.text(8, 9.1, "tt_um_gosforth_protocol_emu: protocol emulator, four engines, 40 MHz", ha="center", va="center",
+ax.text(8, 9.1, "tt_um_gosforth_protocol_emu: protocol emulator, four engines, 60 MHz", ha="center", va="center",
         fontsize=15, fontweight="bold", color=INK)
 
 # host microcontroller and host port
 box(0.2, 3.6, 2.3, 5.8, HOST, "Host", "RP2040, ESP32,\nPico 2 or any\nSPI master")
 box(3.4, 1.0, 6.3, 8.4, PORT, "SPI host port",
     "SPI mode 0, MSB first\nSCK at most clk / 8\n\n16-bit command:\n[15] read  [14:12] engine\n[5:0] register\n\n"
-    "Per engine:\nprogram 0x00-0x1F\nsettings 0x20-0x25\nTXFIFO 0x26  RXFIFO 0x27\nSTATUS 0x28\n"
-    "Engine A: serialiser\n0x2B, 0x2C, 0x33\n\n"
-    "Chip-wide:\nFILTER 0x29   ID 0x2A", bsize=10)
+    "Per engine:\nPADDR 0x00  PDATA 0x01\nSTART ... TXSRC 0x02-0x0B\nsettings 0x20-0x25\nTXFIFO 0x26  RXFIFO 0x27\n"
+    "Engine A: serialiser,\nreceiver 0x2B-0x39\n\n"
+    "Chip-wide:\nFILTER 0x29   ID 0x2A\nSIG 0x3C   FLAGS 0x3D\nIRQEN 0x3E   RUN 0x3F", bsize=10)
 arrow(2.3, 5.2, 3.4, 5.2)
 ax.text(2.85, 5.32, "CS  ui[0]\nSCK ui[1]\nMOSI ui[2]", ha="center", va="bottom", fontsize=9, color=INK)
 arrow(3.4, 4.2, 2.3, 4.2)
 ax.text(2.85, 4.08, "MISO uo[0]\nIRQ  uo[1]", ha="center", va="top", fontsize=9, color=INK)
 
 # engines
-eng_y = [(6.75, 8.4, "Engine A (0)", "32-word program\n+ serialiser,\n64-word TX FIFO"),
-         (4.95, 6.35, "Engine B (1)", "32-word program,\nits own\nclock divider"),
-         (3.05, 4.45, "Engine C (2)", "32-word program,\nits own\nclock divider"),
-         (1.0, 2.55, "Engine D (3)", "32-word program,\nits own\nclock divider")]
+eng_y = [(6.75, 8.4, "Engine A (0)", "64 instructions\n+ serialiser, receiver,\n1024-word buffer"),
+         (4.95, 6.35, "Engine B (1)", "64 instructions,\nits own\nclock divider"),
+         (3.05, 4.45, "Engine C (2)", "64 instructions,\nits own\nclock divider"),
+         (1.0, 2.55, "Engine D (3)", "64 instructions,\nits own\nclock divider")]
 for y0, y1, name, body in eng_y:
     box(7.4, y0, 9.7, y1, ENG, name, body, bsize=9.5)
     arrow(6.3, (y0 + y1) / 2, 7.4, (y0 + y1) / 2, both=True)
     arrow(9.7, (y0 + y1) / 2, 10.6, (y0 + y1) / 2, both=True)
-ax.text(6.85, 1.65, "program, settings,\nFIFOs: 4 words\neach way (A's\nTX FIFO 64)", ha="center", va="top", fontsize=7.5,
+ax.text(6.85, 1.65, "program, settings,\nFIFOs: 4 words\neach way (A's\nbuffer 1024)", ha="center", va="top", fontsize=7.5,
         color=INK)
 ax.text(10.15, 1.65, "levels and\ndirections out;\ninputs in", ha="center", va="top", fontsize=7.5, color=INK)
 
@@ -83,7 +83,7 @@ arrow(12.9, 7.65, 13.9, 7.65)
 arrow(12.9, 5.0, 13.9, 5.0, both=True)
 arrow(13.9, 1.75, 12.9, 1.75)
 
-ax.text(8, 0.45, "Engines read pins 8-13 as 0; pins 14 and 20-31 have no chip pin and read 0.   IRQ is high while any engine's RX FIFO holds a word.",
+ax.text(8, 0.45, "Engines read pins 8-13 as 0; pins 14 and 20-31 have no chip pin and read 0.   8 flags shared by the engines and the host.   IRQ: an engine's RX FIFO or a flag, chosen by IRQEN.",
         ha="center", va="center", fontsize=10, color=INK)
 
 fig.savefig("docs/block_diagram.png", dpi=110, facecolor="white")

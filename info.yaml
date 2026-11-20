@@ -46,7 +46,7 @@ pinout:
 
   # Outputs
   uo[0]: "MISO (host SPI)"
-  uo[1]: "IRQ (RX data waiting)"
+  uo[1]: "IRQ (RX data or a flag, per IRQEN)"
   uo[2]: "engine pin 8 (out)"
   uo[3]: "engine pin 9 (out)"
   uo[4]: "engine pin 10 (out)"
