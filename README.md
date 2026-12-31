@@ -1,6 +1,6 @@
 ![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg) ![](../../workflows/fpga/badge.svg)
 
-# Protocol emulator
+# A Simple Electrician's Endeavour
 
 Four small programmable engines behind an SPI host port, engine A with a bit-cell serialiser (Manchester or NRZ, up to
 10 Mbit/s), for Tiny Tapeout on IHP SG13 CMOS5L (8x4 tiles, 40 MHz).
