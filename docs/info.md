@@ -410,12 +410,12 @@ From the Tiny Tapeout flow's layout run of this design (IHP SG13 CMOS5L, 8x4 til
 |---|---|
 | Die | 1724.16 x 710.64 µm (8x4 tiles) |
 | Core area | about 1.208 mm² |
-| Standard cells | 35,903 |
+| Standard cells | 35,562 |
 | SRAM blocks | 8 x RM_IHPSG13_1P_64x16_c2 (the program memories, two per engine), 1 x RM_IHPSG13_1P_1024x16_c2_bm_bist (engine A's buffer) |
 | Block placement | engine A's buffer in the bottom-left corner; each engine's two program blocks, one on the bottom edge and one on the top |
-| Utilisation | 54.5 % |
-| Setup, worst slack | +0.618 ns (slow corner), +5.97 ns (typical), +8.44 ns (fast) |
-| Hold, worst slack | +0.245 ns (fast corner) |
+| Utilisation | 54.6 % |
+| Setup, worst slack | +0.821 ns (slow corner), +5.52 ns (typical), +8.16 ns (fast) |
+| Hold, worst slack | +0.239 ns (fast corner) |
 | Routing DRC, KLayout DRC, LVS, antenna | 0 |
 
 ## External hardware
