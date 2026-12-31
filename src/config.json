@@ -68,10 +68,11 @@
   "//": "Eight program-store macros (236.80 x 64.36 um), one column per engine: the low half on the bottom edge (FS, y 3.78) and the high half on the top edge (N, y 638.82), Metal2 signal pins facing the core. x = 3.36 + 44.96 k: engine 0 low and high k6 (x 273.12); engine 1 low k12 (x 542.88), high k17 (x 767.68); engine 2 low k22 (x 992.48), high k27 (x 1217.28); engine 3 low and high k33 (x 1487.04, the right edge).",
   "//": "Engines 0 and 3 have their two halves at the same x; engines 1 and 2 have the high half five steps (224.80 um) right of the low half. Every macro sits on the 44.96 um stripe grid, whose supply stripes run the full core height.",
   "//": "Engine 0's 1024-word buffer, RM_IHPSG13_1P_1024x16_c2_bm_bist (236.80 x 336.46 um, the same pin and supply-column layout as the 64x16, taller), in the bottom-left corner (x 3.36, k = 0; y 3.78, top 340.24), FS: pins face up into the core, beside engine 0's low half.",
+  "//": "The macros' LEFs are IHP's with the Metal4 keep-outs cut where the power stripes cross and the GDS has no metal (trim_sram_lef.py): LibreLane 3.1.0 reports a stripe over a keep-out as a short.",
   "MACROS": {
     "RM_IHPSG13_1P_64x16_c2": {
       "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_64x16_c2.gds"],
-      "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_64x16_c2.lef"],
+      "lef": ["dir::lef/RM_IHPSG13_1P_64x16_c2.lef"],
       "spice": ["pdk_dir::libs.ref/sg13cmos5l_sram/cdl/RM_IHPSG13_1P_64x16_c2.cdl"],
       "nl": [],
       "spef": {},
@@ -93,7 +94,7 @@
     },
     "RM_IHPSG13_1P_1024x16_c2_bm_bist": {
       "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_1024x16_c2_bm_bist.gds"],
-      "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_1024x16_c2_bm_bist.lef"],
+      "lef": ["dir::lef/RM_IHPSG13_1P_1024x16_c2_bm_bist.lef"],
       "spice": ["pdk_dir::libs.ref/sg13cmos5l_sram/cdl/RM_IHPSG13_1P_1024x16_c2_bm_bist.cdl"],
       "nl": [],
       "spef": {},
