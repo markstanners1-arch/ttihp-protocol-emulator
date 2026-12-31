@@ -312,7 +312,7 @@ from a FIFO patch.
 
 ### First contact
 
-Any SPI master can drive the chip: on the Tiny Tapeout demo board, the RP2040 driving `ui_in[2:0]` and reading
+Any SPI master can drive the chip: on the Tiny Tapeout demo board, the RP2350 driving `ui_in[2:0]` and reading
 `uo_out[1:0]`. Keep SCK at or below clk / 8. Byte sequences below are shown as they go out on MOSI.
 
 1. **Read the ID register.** Send `80 2A 00 00`; the last two bytes back on MISO are `00 34`: version 3 (instruction
@@ -403,24 +403,24 @@ The design is proven three ways after every change, and each new test is checked
 
 ### Layout figures
 
-From the Tiny Tapeout flow's layout run of this design (GitHub Actions run 44540085171: IHP SG13 CMOS5L, 8x4 tiles,
+From the Tiny Tapeout flow's layout run of this design (IHP SG13 CMOS5L, 8x4 tiles,
 60 MHz clock). Every job passed: layout, the gate-level test and the precheck.
 
 | Item | Value |
 |---|---|
 | Die | 1724.16 x 710.64 µm (8x4 tiles) |
 | Core area | about 1.208 mm² |
-| Standard cells | 35,097 |
+| Standard cells | 35,903 |
 | SRAM blocks | 8 x RM_IHPSG13_1P_64x16_c2 (the program memories, two per engine), 1 x RM_IHPSG13_1P_1024x16_c2_bm_bist (engine A's buffer) |
 | Block placement | engine A's buffer in the bottom-left corner; each engine's two program blocks, one on the bottom edge and one on the top |
-| Utilisation | 53.4 % |
-| Setup, worst slack | +0.449 ns (slow corner), +5.74 ns (typical), +8.27 ns (fast) |
-| Hold, worst slack | +0.078 ns (fast corner) |
+| Utilisation | 54.5 % |
+| Setup, worst slack | +0.618 ns (slow corner), +5.97 ns (typical), +8.44 ns (fast) |
+| Hold, worst slack | +0.245 ns (fast corner) |
 | Routing DRC, KLayout DRC, LVS, antenna | 0 |
 
 ## External hardware
 
-- **A host:** any microcontroller with SPI mode 0 and one input for IRQ, such as the RP2040 on the Tiny Tapeout demo
+- **A host:** any microcontroller with SPI mode 0 and one input for IRQ, such as the RP2350 on the Tiny Tapeout demo
   board. Keep SCK at or below 7.5 MHz for a 60 MHz chip clock.
 - **For I2C, 1-Wire and other open-drain buses:** pull-up resistors to 3.3 V on the bus lines, which go on engine
   pins 0-7 (`uio`).

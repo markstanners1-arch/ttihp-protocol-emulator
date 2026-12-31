@@ -1,6 +1,6 @@
 // One cluster: NENG engines (populated slots, 1 to NSLOT) sharing a pin bank, with their setting registers,
 // the pin mux ("lowest engine wins"), the 8 shared flags, the FIFO patch between engines, the IRQ mask, the group
-// start, and this cluster's slice of the host register file (v1.0: private/isa_v1.md until docs/host_port.md).
+// start, and this cluster's slice of the host register file (v1.0: docs/host_port.md).
 // The chip (src/chip.v) holds the host port, the input filter and the ID register and instantiates NCLUSTER of these.
 // Checked against model/cluster.py by the whole-chip test (test/tb_chip.v).
 //

@@ -1,4 +1,4 @@
-// One protocol engine, built from the v1.0 instruction set (32-bit words; private/isa_v1.md until docs/isa.md).
+// One protocol engine, built from the v1.0 instruction set (32-bit words; docs/isa.md).
 // Checked against the Python model (model/engine.py) every system clock by model/cosim.py.
 //
 // In 74-series terms: a 16-bit clock divider, a 6-bit program counter, two 16-bit
